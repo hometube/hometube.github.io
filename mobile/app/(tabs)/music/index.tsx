@@ -9,9 +9,11 @@ import {
   TextInput,
   Image,
   Modal,
+  AppState,
+  Alert,
 } from "react-native";
 import { FlashList } from "@shopify/flash-list";
-import { router } from "expo-router";
+import { router, useFocusEffect } from "expo-router";
 import { API, isLocalModeAsync } from "@/api";
 import { useUserStore } from "@/stores/userStore";
 import { useLibraryStore } from "@/stores/libraryStore";
@@ -19,6 +21,7 @@ import { useMusicStore } from "@/stores/musicStore";
 import { useSettingsStore } from "@/stores/settingsStore";
 import { useDownloadStore } from "@/stores/downloadStore";
 import { AddToPlaylistSheet } from "@/components";
+import { sharePlaylist, shareSong } from "@/share";
 import Ionicons from "@expo/vector-icons/Ionicons";
 import type { Music, Playlist } from "@/types";
 
@@ -59,11 +62,28 @@ export default function MusicHome() {
   useEffect(() => {
     loadSettings();
     isLocalModeAsync().then(setIsLocal);
-    if (user) {
-      loadPlaylists(user.id);
-      loadMusic(user.id);
-    }
-  }, [user]);
+  }, []);
+
+  // Reload whenever the screen gains focus and whenever the app resumes:
+  // playlists/music created or edited elsewhere (desktop, another phone)
+  // must appear without a manual pull-to-refresh.
+  useFocusEffect(
+    useCallback(() => {
+      if (!user) return;
+      loadPlaylists(user.id, true);
+      loadMusic(user.id, true);
+    }, [user, loadPlaylists, loadMusic])
+  );
+
+  useEffect(() => {
+    const sub = AppState.addEventListener("change", (s) => {
+      if (s === "active" && user) {
+        loadPlaylists(user.id, true);
+        loadMusic(user.id, true);
+      }
+    });
+    return () => sub.remove();
+  }, [user, loadPlaylists, loadMusic]);
 
   const onRefresh = useCallback(async () => {
     setRefreshing(true);
@@ -292,6 +312,14 @@ export default function MusicHome() {
             destructive: true,
           });
         }
+        items.push({
+          icon: "share-social-outline",
+          label: "Share",
+          onPress: () =>
+            shareSong(song).catch((e: any) =>
+              Alert.alert("Share failed", e?.message || String(e))
+            ),
+        });
       }
       return items;
     },
@@ -316,6 +344,15 @@ export default function MusicHome() {
         <TouchableOpacity
           style={styles.playlistCard}
           onPress={() => handlePlaylistPress(item)}
+          onLongPress={
+            item._virtual || isLocal
+              ? undefined
+              : () =>
+                  sharePlaylist({ id: item.id, name: item.name }).catch(
+                    (e: any) =>
+                      Alert.alert("Share failed", e?.message || String(e))
+                  )
+          }
         >
           <View style={[styles.playlistIcon, item._virtual && styles.virtualIcon]}>
             <Ionicons
@@ -339,7 +376,7 @@ export default function MusicHome() {
         </TouchableOpacity>
       );
     },
-    [music]
+    [music, isLocal]
   );
 
   return (

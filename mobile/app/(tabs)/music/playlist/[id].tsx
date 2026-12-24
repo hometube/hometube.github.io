@@ -19,6 +19,7 @@ import { useLibraryStore } from "@/stores/libraryStore";
 import { useDownloadStore } from "@/stores/downloadStore";
 import { useConnectionStore } from "@/stores/connectionStore";
 import { AddToPlaylistSheet } from "@/components";
+import { sharePlaylist, shareSong } from "@/share";
 import Ionicons from "@expo/vector-icons/Ionicons";
 import type { Music, Playlist } from "@/types";
 
@@ -323,6 +324,23 @@ export default function PlaylistView() {
     await downloadForOffline(songs);
   };
 
+  const handleSharePlaylist = async () => {
+    if (!playlist || isVirtual) return;
+    try {
+      await sharePlaylist({ id: playlist.id, name: playlistName });
+    } catch (e: any) {
+      Alert.alert("Share failed", e?.message || String(e));
+    }
+  };
+
+  const handleShareSong = async (song: Music) => {
+    try {
+      await shareSong(song);
+    } catch (e: any) {
+      Alert.alert("Share failed", e?.message || String(e));
+    }
+  };
+
   const handleDeletePlaylist = () => {
     Alert.alert("Delete Playlist", `Delete "${playlistName}"?`, [
       { text: "Cancel", style: "cancel" },
@@ -465,6 +483,13 @@ export default function PlaylistView() {
         });
       }
     }
+    if (!isLocal) {
+      items.push({
+        icon: "share-social-outline",
+        label: "Share",
+        onPress: () => handleShareSong(song),
+      });
+    }
     items.push({
       icon: "list",
       label: "Add to Playlist",
@@ -546,6 +571,7 @@ export default function PlaylistView() {
     { icon: "add", label: "Add to Queue", onPress: handleAddToQueue },
     { icon: "shuffle", label: "Shuffle and Add to Queue", onPress: handleShuffleAddToQueue },
     ...(!isLocal ? [{ icon: "download", label: "Download All", onPress: handleDownloadAll }] : []),
+    ...(!isLocal && !isVirtual ? [{ icon: "share-social-outline", label: "Share Playlist", onPress: handleSharePlaylist }] : []),
     ...(!isVirtual && !offlineOnly ? [{ icon: "reorder-three", label: manageMode ? "Done" : "Manage", onPress: toggleManageMode }] : []),
     ...(!isVirtual ? [{ icon: "pencil", label: "Rename Playlist", onPress: openRename }] : []),
     ...(!isVirtual ? [{ icon: "trash", label: "Delete Playlist", onPress: handleDeletePlaylist, destructive: true }] : []),

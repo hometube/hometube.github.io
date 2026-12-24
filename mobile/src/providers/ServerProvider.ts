@@ -404,6 +404,16 @@ export class ServerProvider extends DataProvider {
     }
 
     try {
+      // Have the SERVER fetch the track on its durable background job queue
+      // (2 workers, deduped per item, clears fail-fast error markers) before
+      // transferring it. The old flow let GET /file lazy-download inside the
+      // request: bulk playlist downloads ran ~8 concurrent yt-dlp extractions
+      // through one long HTTP request each — YouTube throttled some, phone
+      // transfers timed out, and a recorded failure then failed fast (502)
+      // on every retry. Queue-then-fetch makes retries actually progress.
+      const queued = await this._queueServerDownload(songId);
+      if (queued && !queued.skipped) await this._waitForServerJob(songId);
+
       const url = this._withToken(this._apiUrl(`music/${songId}/file`));
       const dir = this._cacheDir;
       await FileSystem.makeDirectoryAsync(dir, { intermediates: true });
@@ -413,8 +423,24 @@ export class ServerProvider extends DataProvider {
         `${dir}music_${songId}.tmp`,
         { headers: { ...this._authHeaders } }
       );
-      const result = await downloadResumable.downloadAsync();
+      // The file now exists server-side, so this is a fast LAN transfer;
+      // one retry covers a blip without dropping the song from the batch.
+      let result: any = null;
+      for (let attempt = 0; attempt < 2 && !result; attempt++) {
+        try {
+          result = await downloadResumable.downloadAsync();
+        } catch (e) {
+          if (attempt === 1) throw e;
+          await new Promise((r) => setTimeout(r, 1000));
+        }
+      }
       if (!result) return null;
+      // downloadAsync can resolve with an HTTP error status; never cache an
+      // error body as if it were media.
+      const status = (result as any).statusCode ?? (result as any).status;
+      if (status != null && status >= 400) {
+        throw new Error(`Server responded ${status} fetching music ${songId}`);
+      }
 
       const finalPath = `${dir}music_${songId}.cache`;
       await FileSystem.moveAsync({
@@ -427,6 +453,51 @@ export class ServerProvider extends DataProvider {
     } catch (e) {
       console.log(`Cache download failed for music ${songId}:`, e);
       return null;
+    }
+  }
+
+  /** POST /music/{id}/download — queues (or joins) the server job, or reports
+   *  the track already on disk (`skipped`, no job to wait for). null when the
+   *  server couldn't be reached (the GET below then falls back to the lazy
+   *  in-request path). */
+  private async _queueServerDownload(
+    songId: number
+  ): Promise<{ skipped: boolean } | null> {
+    try {
+      const res = await this._fetch<any>("POST", `music/${songId}/download`, {});
+      return { skipped: !!(res && res.skipped) };
+    } catch {
+      return null;
+    }
+  }
+
+  /** Poll GET /downloads until this song's job finishes. Job errors surface
+   *  the server's reason; a lost job (server restart wipes the in-memory
+   *  registry) or a generous timeout falls through to the GET, which
+   *  single-flights on any still-active job server-side. */
+  private async _waitForServerJob(songId: number): Promise<void> {
+    const deadline = Date.now() + 30 * 60 * 1000;
+    let missing = 0;
+    while (Date.now() < deadline) {
+      let jobs: any[];
+      try {
+        jobs = (await this._fetch<any>("GET", "downloads", {})) as any[];
+      } catch {
+        return; // server unreachable; the GET below reports it
+      }
+      const job = Array.isArray(jobs)
+        ? jobs.find((j) => j && j.item_id === songId && j.type === "music")
+        : undefined;
+      if (!job) {
+        if (++missing >= 2) return;
+        await new Promise((r) => setTimeout(r, 1500));
+        continue;
+      }
+      if (job.status === "done") return;
+      if (job.status === "error") {
+        throw new Error(job.error || `Server download failed for music ${songId}`);
+      }
+      await new Promise((r) => setTimeout(r, 1500));
     }
   }
 
@@ -489,6 +560,66 @@ export class ServerProvider extends DataProvider {
     } as any);
 
     const res = await this._fetchWithTimeout(url, {
+      method: "POST",
+      headers: { ...this._authHeaders },
+      body: formData,
+    });
+    if (!res.ok) {
+      const text = await res.text();
+      throw new Error(`Import failed: ${text}`);
+    }
+    return res.json();
+  }
+
+  /** Shared .ht download (GET /api/share): resumable straight to a cache file,
+   *  so large playlists never buffer in JS memory. Returns the file URI. */
+  async exportShare(
+    query: Record<string, string | number>,
+    fileName: string
+  ): Promise<string> {
+    const qs = new URLSearchParams(
+      Object.entries(query).map(([k, v]) => [k, String(v)])
+    ).toString();
+    const url = this._withToken(this._apiUrl(`share?${qs}`));
+    const path = `${FileSystem.cacheDirectory}${fileName}`;
+    await FileSystem.deleteAsync(path, { idempotent: true });
+
+    const download = FileSystem.createDownloadResumable(url, path, {
+      headers: { ...this._authHeaders },
+    });
+    const result = await download.downloadAsync();
+    if (!result) throw new Error("Share download failed");
+    const status = (result as any).statusCode;
+    if (status != null && status >= 400) {
+      // The server answers share errors as JSON; surface its reason.
+      let detail = "";
+      try {
+        detail = String(
+          JSON.parse(await FileSystem.readAsStringAsync(result.uri)).detail || ""
+        );
+      } catch {
+        /* error body wasn't JSON */
+      }
+      await FileSystem.deleteAsync(result.uri, { idempotent: true });
+      throw new Error(detail || `Share failed: HTTP ${status}`);
+    }
+    return result.uri;
+  }
+
+  /** Merge a shared .ht into the server library, claimed by `userId`. */
+  async importShareData(
+    file: any,
+    userId: number
+  ): Promise<{ ok: boolean; summary: string }> {
+    const formData = new FormData();
+    formData.append("file", {
+      uri: file.uri,
+      name: file.name || "hometube-share.ht",
+      type: file.mimeType || "application/zip",
+    } as any);
+    formData.append("user_id", String(userId));
+
+    const res = await this._fetchWithTimeout(this._apiUrl("import/share"), {
       method: "POST",
       headers: { ...this._authHeaders },
       body: formData,

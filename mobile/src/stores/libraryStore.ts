@@ -7,7 +7,10 @@ interface LibraryState {
   playlists: Playlist[];
   isLoading: boolean;
   error: string | null;
-  loadedForUserId: number | null;
+  // Separate cache guards per resource: one shared flag let loadMusic and
+  // loadPlaylists skip each other (whoever finished first blocked the other).
+  loadedMusicForUserId: number | null;
+  loadedPlaylistsForUserId: number | null;
 
   loadMusic: (userId: number, force?: boolean) => Promise<void>;
   loadPlaylists: (userId: number, force?: boolean) => Promise<void>;
@@ -21,14 +24,15 @@ export const useLibraryStore = create<LibraryState>((set, get) => ({
   playlists: [],
   isLoading: false,
   error: null,
-  loadedForUserId: null,
+  loadedMusicForUserId: null,
+  loadedPlaylistsForUserId: null,
 
   loadMusic: async (userId, force) => {
-    if (!force && get().loadedForUserId === userId) return;
+    if (!force && get().loadedMusicForUserId === userId) return;
     set({ isLoading: true, error: null });
     try {
       const music = await API.get("/music", { user_id: userId, kind: "music" });
-      set({ music: music as Music[], loadedForUserId: userId });
+      set({ music: music as Music[], loadedMusicForUserId: userId });
     } catch (err: any) {
       set({ error: err.message });
     } finally {
@@ -37,14 +41,14 @@ export const useLibraryStore = create<LibraryState>((set, get) => ({
   },
 
   loadPlaylists: async (userId, force) => {
-    if (!force && get().loadedForUserId === userId) return;
+    if (!force && get().loadedPlaylistsForUserId === userId) return;
     set({ isLoading: true, error: null });
     try {
       const playlists = await API.get("/playlists", {
         user_id: userId,
         kind: "music",
       });
-      set({ playlists: playlists as Playlist[], loadedForUserId: userId });
+      set({ playlists: playlists as Playlist[], loadedPlaylistsForUserId: userId });
     } catch (err: any) {
       set({ error: err.message });
     } finally {
@@ -57,7 +61,9 @@ export const useLibraryStore = create<LibraryState>((set, get) => ({
       await API.post(`/playlists/${playlistId}/add`, {
         music_id: song.id,
       });
-      await get().loadPlaylists(song.added_by);
+      // Force: membership just changed on the server; a cached load would
+      // leave the new song out of the playlist.
+      await get().loadPlaylists(song.added_by, true);
     } catch (err: any) {
       set({ error: err.message });
     }

@@ -6,6 +6,7 @@ import {
   StyleSheet,
   Image,
   Modal,
+  Alert,
 } from "react-native";
 import { FlashList } from "@shopify/flash-list";
 import Ionicons from "@expo/vector-icons/Ionicons";
@@ -14,6 +15,7 @@ import { useMusicStore } from "@/stores/musicStore";
 import { useLibraryStore } from "@/stores/libraryStore";
 import { useDownloadStore } from "@/stores/downloadStore";
 import { EmptyState } from "@/components";
+import { shareSong } from "@/share";
 import type { Music } from "@/types";
 
 interface PlayingRowProps {
@@ -154,6 +156,14 @@ export default function PlayingView() {
             destructive: true,
           });
         }
+        items.push({
+          icon: "share-social-outline",
+          label: "Share",
+          onPress: () =>
+            shareSong(song).catch((e: any) =>
+              Alert.alert("Share failed", e?.message || String(e))
+            ),
+        });
       }
       return items;
     },

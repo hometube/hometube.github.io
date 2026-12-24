@@ -10,6 +10,7 @@ import {
 import { router } from "expo-router";
 import * as DocumentPicker from "expo-document-picker";
 import { API } from "@/api";
+import { useUserStore } from "@/stores/userStore";
 import Ionicons from "@expo/vector-icons/Ionicons";
 
 export default function ImportPage() {
@@ -30,9 +31,29 @@ export default function ImportPage() {
 
       const file = result.assets[0];
 
+      // Share files (hometube-share-*.ht) merge into the library and are
+      // re-homed onto the current user; regular .ht files keep their
+      // existing behavior (full restore in local mode, merge on server).
+      const isShare = /^hometube-share-.*\.ht$/i.test(file.name || "");
       const provider = await (await import("@/providers")).getProvider();
       if (provider.type === "local") {
+        if (isShare) {
+          throw new Error(
+            "Shared playlists can only be merged in server mode — the regular import here replaces ALL local data."
+          );
+        }
         await provider.importData({ uri: file.uri, name: file.name });
+      } else if (isShare) {
+        const { user } = useUserStore.getState();
+        if (!user) {
+          throw new Error(
+            "Pick a user first — shared items are merged into that user's library."
+          );
+        }
+        await API.importShareData(
+          { uri: file.uri, name: file.name, mimeType: file.mimeType },
+          user.id
+        );
       } else {
         await API.importData({
           uri: file.uri,
