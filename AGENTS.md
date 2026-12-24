@@ -100,6 +100,8 @@ ht mobile --build           # Build the Android APK (release by default)
 ht mobile --build --release # Build, then publish the APK as a GitHub Release
 ht mobile --release         # Publish the newest built APK to a GitHub Release
 ht mobile --deploy          # Install the built APK onto a connected device
+ht desktop --build [--clean] # Build sidecar + Tauri bundles locally (dmg on macOS, exe on Windows)
+ht desktop --release [--tag] # Publish the local bundles to a GitHub Release (desktop-v<version>)
 ht build-server [--clean]   # Compile the desktop sidecar: bun build --compile -> server/dist/
 ht fixart [--data-dir DIR]  # Backfill missing album art for downloaded music
 
@@ -131,6 +133,16 @@ bundled under the app's resources (`Resources/hometube-server/hometube-server[.e
 `tauri.conf.json` bundles `server/dist/` as a resource, so the sidecar build
 must succeed before `tauri build`. Port: `HOMETUBE_PORT` (default 8000).
 See `docs/tauri-desktop-plan.md`.
+
+**Releases** — two routes:
+1. **CI**: bump the version (`tauri.conf.json` + `Cargo.toml`/`Cargo.lock`),
+   commit, `git push desktop-v<version>` — `.github/workflows/desktop.yml`
+   builds the macOS dmg + Windows nsis and publishes the GitHub Release.
+2. **Local**: `ht desktop --build && ht desktop --release` publishes the
+   locally-built bundles. Note: `gh release create` with a fresh tag *does*
+   fire the tag-push workflow, so the command auto-cancels the triggered CI
+   run to keep the local artifacts. Prefer this route when GitHub's arm64
+   macOS runner pool is capacity-starved (seen twice on 2026-12-24).
 
 ### Mobile (React Native / Expo)
 ```bash

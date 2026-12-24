@@ -4,7 +4,7 @@
 //
 //   ht install | init | login | download | export | import | songs |
 //   playlists | videos | podcasts | settings | update | serve | pair |
-//   mobile | build-server | fixart | fixaudio
+//   mobile | desktop | build-server | fixart | fixaudio
 import { Database } from "bun:sqlite";
 import {
   chmodSync, copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync,
@@ -1263,6 +1263,128 @@ function deployApk(variant: string, device: string | null): void {
   console.log("Installed successfully.");
 }
 
+// ---- Desktop (Tauri): local build + GitHub Release publishing ----
+// Mirrors the mobile flow: build the bundles on this machine, then publish
+// them to a GitHub Release. `gh release create` creates the tag server-side,
+// and API-created tags don't fire `push: tags` workflows — so GitHub Actions
+// won't rebuild (and clobber) the local bundles. For a CI build instead,
+// bump the version, commit, and `git push desktop-v<version>` as usual.
+
+function desktopVersion(): string {
+  try {
+    return (
+      JSON.parse(readFileSync(join(REPO_ROOT, "desktop", "src-tauri", "tauri.conf.json"), "utf8"))
+        ?.version ?? "0.0.0"
+    );
+  } catch {
+    return "0.0.0";
+  }
+}
+
+function desktopArtifacts(): string[] {
+  const dir =
+    process.platform === "darwin"
+      ? join(REPO_ROOT, "desktop", "src-tauri", "target", "release", "bundle", "dmg")
+      : process.platform === "win32"
+        ? join(REPO_ROOT, "desktop", "src-tauri", "target", "release", "bundle", "nsis")
+        : "";
+  if (!dir || !existsSync(dir)) return [];
+  const suffix = process.platform === "darwin" ? ".dmg" : ".exe";
+  return readdirSync(dir)
+    .filter((f) => f.endsWith(suffix) && !f.startsWith("rw.")) // rw.* = leftover dmg intermediates
+    .map((f) => join(dir, f));
+}
+
+function buildDesktop(clean: boolean): void {
+  if (process.platform !== "darwin" && process.platform !== "win32") {
+    die("Error: local desktop bundles are only supported on macOS and Windows.");
+  }
+  const desktopDir = join(REPO_ROOT, "desktop");
+  if (!statSync(desktopDir, { throwIfNoEntry: false })?.isDirectory()) {
+    die(`Error: desktop directory not found: ${desktopDir}`, 1);
+  }
+  // Sidecar first: tauri.conf.json bundles server/dist as an app resource.
+  cmdBuildServer(clean);
+  if (!existsSync(join(desktopDir, "node_modules"))) {
+    console.log("Installing desktop dependencies (npm install)...");
+    if (run(["npm", "install"], { cwd: desktopDir }) !== 0) die("Error: npm install failed", 1);
+  }
+  const bundles = process.platform === "darwin" ? "app,dmg" : "nsis";
+  console.log(`Building desktop app (tauri build --bundles ${bundles})...`);
+  if (run(["npm", "run", "tauri", "build", "--", "--bundles", bundles], { cwd: desktopDir }) !== 0) {
+    die("Error: tauri build failed", 1);
+  }
+  const artifacts = desktopArtifacts();
+  console.log("Build complete:");
+  for (const a of artifacts) console.log(`  ${a}`);
+  if (!artifacts.length) console.log("Warning: no bundle files found under target/release/bundle/.");
+}
+
+function releaseDesktop(tag: string | null): void {
+  const artifacts = desktopArtifacts();
+  if (!artifacts.length) {
+    console.error("No desktop bundles found.");
+    die("Build it first with: ht desktop --build", 1);
+  }
+  if (!which("gh")) die("Error: GitHub CLI (gh) not found. Install it from https://cli.github.com/", 1);
+  const relTag = tag || `desktop-v${desktopVersion()}`;
+  const platform = process.platform === "darwin" ? "macOS" : "Windows";
+  if (run(["gh", "release", "view", relTag], { quiet: true }) === 0) {
+    console.log(`Release ${relTag} already exists — uploading/replacing bundle assets...`);
+    if (run(["gh", "release", "upload", relTag, ...artifacts, "--clobber"]) !== 0) {
+      die("Error: GitHub release upload failed", 1);
+    }
+  } else {
+    const sha = gitShortSha();
+    const notes =
+      `Desktop ${platform} bundles (${desktopVersion()}` + (sha ? `, commit ${sha})` : ")");
+    console.log(`Creating GitHub release ${relTag}...`);
+    if (
+      run([
+        "gh",
+        "release",
+        "create",
+        relTag,
+        ...artifacts,
+        "--title",
+        `HomeTube desktop ${relTag}`,
+        "--notes",
+        notes,
+      ]) !== 0
+    ) die("Error: GitHub release failed", 1);
+    cancelCiRerunFor(relTag);
+  }
+  console.log(`Released: ${relTag}`);
+}
+
+// `gh release create` with a fresh tag fires the `push: tags` workflow
+// (desktop.yml) — cancel that run so the CI build can't overwrite the
+// bundles we just published locally. A plain `git push <tag>` still
+// triggers CI as before; this only protects the local-release path.
+function cancelCiRerunFor(tag: string): void {
+  for (let attempt = 0; attempt < 3; attempt++) {
+    let runs: { databaseId: number; headBranch: string; status: string }[] = [];
+    try {
+      runs = JSON.parse(
+        runOut([
+          "gh", "run", "list", "--workflow", "desktop.yml", "--limit", "20",
+          "--json", "databaseId,headBranch,status",
+        ])
+      );
+    } catch {
+      return; // gh hiccup — never block the release over the cancel
+    }
+    for (const r of runs) {
+      if (r.headBranch === tag && (r.status === "queued" || r.status === "in_progress")) {
+        run(["gh", "run", "cancel", String(r.databaseId)], { quiet: true });
+        console.log(`Cancelled the CI rebuild for ${tag} — the release keeps the local bundles.`);
+        return;
+      }
+    }
+    Bun.sleepSync(4000); // the triggered run can take a few seconds to appear
+  }
+}
+
 function cmdBuildServer(clean: boolean): void {
   const outDir = join(SERVER_DIR, "dist");
   if (clean) rmSync(outDir, { recursive: true, force: true });
@@ -1426,6 +1548,7 @@ Usage:
   ht serve [--host H] [--port P]             Start the HomeTube server
   ht pair [--port P] [--ttl SECS]            Mint a one-time pairing token
   ht mobile --build|--release|--deploy       Android app workflows
+  ht desktop --build|--release [--tag TAG]   Build the desktop app locally + publish bundles to a GitHub Release
   ht build-server [--clean]                  Compile the server sidecar with Bun
   ht fixart [--data-dir DIR]                 Backfill missing album art
   ht fixaudio [--data-dir DIR]               Convert Opus/Ogg/WebM music to MP3 (desktop playback)`;
@@ -1565,6 +1688,16 @@ function main(): void {
       if (b(flags, "build")) buildApk(variant);
       if (b(flags, "release")) releaseApk(variant, s(flags, "tag"));
       if (b(flags, "deploy")) deployApk(variant, s(flags, "device"));
+      return;
+    }
+    case "desktop": {
+      const { flags } = parseFlags(rest, { build: {}, release: {}, clean: {}, tag: { value: true } });
+      if (!(b(flags, "build") || b(flags, "release"))) {
+        console.log("Usage: ht desktop --build [--clean] | --release [--tag TAG]   (build locally + publish bundles to a GitHub Release)");
+        return;
+      }
+      if (b(flags, "build")) buildDesktop(b(flags, "clean"));
+      if (b(flags, "release")) releaseDesktop(s(flags, "tag"));
       return;
     }
     case "build-server": {
