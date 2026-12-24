@@ -3,8 +3,11 @@
 // shapes mirror main.py; downloads run through the background job registry.
 import type { Context, Hono } from "hono";
 import type { Env } from "../app";
+import { existsSync } from "node:fs";
+import { join } from "node:path";
 import { clearDownloadError, serialize, type Row } from "../db";
 import { fail } from "../errors";
+import { downloadsDir } from "../paths";
 import * as ytdlp from "../services/ytdlp";
 import * as downloader from "../services/downloader";
 
@@ -301,6 +304,17 @@ export function registerMedia(app: App) {
     const active = downloader.activeFor("music", Number(music.id));
     if (active) {
       return c.json({ ok: true, job_id: active.id, queued: true }, 202);
+    }
+    // Already on disk: don't queue a pointless yt-dlp extraction — bulk
+    // retries would otherwise burst the extractor and invite bot checks.
+    // Clients that poll for a job treat "no job" as fetch-via-GET, which is
+    // instant here (the file route serves from disk).
+    if (
+      music.downloaded &&
+      music.filename &&
+      existsSync(join(downloadsDir(), "music", String(music.filename)))
+    ) {
+      return c.json({ ok: true, job_id: null, queued: false, skipped: true });
     }
     const jobId = downloader.startMusicDownload(Number(music.id), music.added_by as number | null);
     return c.json({ ok: true, job_id: jobId, queued: false }, 202);

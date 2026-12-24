@@ -376,7 +376,7 @@ async function cmdDownload(url: string, flags: Record<string, string | boolean>)
         console.log(`  Added: ${title}`);
         if (doDownload) {
           try {
-            const filename = await ytdlp.downloadVideo(entryUrl, String(id), quality);
+            const filename = await ytdlp.downloadVideo(entryUrl, String(entry.id), quality);
             db.run("UPDATE videos SET filename = ?, downloaded = 1 WHERE id = ?", [filename, id]);
             console.log(`  Downloaded: ${title}`);
           } catch (exc) {
@@ -441,7 +441,10 @@ async function cmdDownload(url: string, flags: Record<string, string | boolean>)
       if (existing) {
         if (doDownload && !existing.downloaded) {
           try {
-            const filename = await ytdlp.downloadMusic(String(existing.url || entryUrl), String(existing.id));
+            const filename = await ytdlp.downloadMusic(
+              String(existing.url || entryUrl),
+              String(existing.video_id || existing.id),
+            );
             db.run("UPDATE music SET filename = ?, downloaded = 1 WHERE id = ?", [filename, Number(existing.id)]);
             console.log(`  Downloaded: ${title}`);
           } catch (exc) {
@@ -479,7 +482,7 @@ async function cmdDownload(url: string, flags: Record<string, string | boolean>)
       const id = Number(changes.lastInsertRowid);
       if (doDownload) {
         try {
-          const filename = await ytdlp.downloadMusic(entryUrl, String(id));
+          const filename = await ytdlp.downloadMusic(entryUrl, String(entry.id));
           db.run("UPDATE music SET filename = ?, downloaded = 1 WHERE id = ?", [filename, id]);
         } catch (exc) {
           console.error(`  Download failed: ${title}: ${exc instanceof Error ? exc.message : String(exc)}`);
@@ -504,6 +507,18 @@ async function cmdDownload(url: string, flags: Record<string, string | boolean>)
     let existing = videoId ? db.query<Row, [string]>("SELECT * FROM videos WHERE video_id = ?").get(videoId) : null;
     if (existing) {
       console.log(`Video already exists: ${existing.title}`);
+      // Same repair loop the music path has: a row with no file (e.g. added by
+      // an older build) re-downloads; yt-dlp treats an on-disk file as done.
+      if (doDownload && !existing.downloaded) {
+        const hint = existing.video_id ? String(existing.video_id) : String(existing.id);
+        try {
+          const filename = await ytdlp.downloadVideo(String(existing.url || url), hint, quality);
+          db.run("UPDATE videos SET filename = ?, downloaded = 1 WHERE id = ?", [filename, Number(existing.id)]);
+          console.log(`Downloaded: ${existing.title}`);
+        } catch (exc) {
+          console.error(`Download failed: ${existing.title}: ${exc instanceof Error ? exc.message : String(exc)}`);
+        }
+      }
     } else {
       const changes = db.run(
         `INSERT INTO videos (video_id, title, url, thumbnail, duration, added_by, quality)
@@ -521,7 +536,7 @@ async function cmdDownload(url: string, flags: Record<string, string | boolean>)
       const id = Number(changes.lastInsertRowid);
       if (doDownload) {
         try {
-          const filename = await ytdlp.downloadVideo(itemUrl, String(id), quality);
+          const filename = await ytdlp.downloadVideo(itemUrl, videoId ?? String(id), quality);
           db.run("UPDATE videos SET filename = ?, downloaded = 1 WHERE id = ?", [filename, id]);
         } catch (exc) {
           console.error(`Download failed: ${info.title}: ${exc instanceof Error ? exc.message : String(exc)}`);
@@ -561,7 +576,10 @@ async function cmdDownload(url: string, flags: Record<string, string | boolean>)
     console.log(`Music already exists: ${title}`);
     if (doDownload && !existing.downloaded) {
       try {
-        const filename = await ytdlp.downloadMusic(String(existing.url || url), String(existing.id));
+        const filename = await ytdlp.downloadMusic(
+          String(existing.url || url),
+          String(existing.video_id || existing.id),
+        );
         db.run("UPDATE music SET filename = ?, downloaded = 1 WHERE id = ?", [filename, Number(existing.id)]);
         console.log(`Downloaded: ${title}`);
       } catch (exc) {
@@ -590,7 +608,7 @@ async function cmdDownload(url: string, flags: Record<string, string | boolean>)
   let ok = false;
   if (doDownload) {
     try {
-      const filename = await ytdlp.downloadMusic(url, String(id));
+      const filename = await ytdlp.downloadMusic(url, videoId ?? String(id));
       db.run("UPDATE music SET filename = ?, downloaded = 1 WHERE id = ?", [filename, id]);
       ok = true;
     } catch (exc) {

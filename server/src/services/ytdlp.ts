@@ -323,8 +323,15 @@ export async function downloadVideoWithProgress(
 ): Promise<string> {
   const dir = join(downloadsDir(), "videos");
   mkdirSync(dir, { recursive: true });
+  // Codec policy: [ext=mp4] filters the CONTAINER, not the codec — YouTube's
+  // AV1 formats are .mp4 too, and plain "best" prefers them, but WKWebView on
+  // pre-M3 Macs cannot decode AV1 at all. Prefer H.264 + AAC, which every
+  // target plays (WKWebView, ExoPlayer, AVPlayer); other codecs only as a
+  // fallback for sources without AVC ladders.
   const fmt =
-    quality !== "best" ? quality : "bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best";
+    quality !== "best"
+      ? quality
+      : "bestvideo[vcodec^=avc][ext=mp4]+bestaudio[ext=m4a]/bestvideo[vcodec^=avc]+bestaudio/best[ext=mp4]/bestvideo+bestaudio/best";
   await runDownload(["-f", fmt, "-o", join(dir, "%(id)s.%(ext)s"), url], url, onProgress, "video");
   onProgress?.(99, "Finalizing");
   const found = newestFileMatching(dir, idHint);
