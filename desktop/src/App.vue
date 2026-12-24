@@ -45,6 +45,10 @@ const inWizard = ref(!wizardDone());
 const view = computed(() => VIEWS[state.view] || HomeView);
 const face = computed(() => currentUser());
 
+// The music transport belongs to the audio surfaces; in the Videos view it
+// clashes with the video player (and open() pauses music there anyway).
+const showTransport = computed(() => player.queue.length && state.view !== "videos");
+
 // Once the server is healthy, load the household (and keep it fresh for
 // faces added from the CLI or the mobile app), and rehydrate the last
 // playback session exactly once.
@@ -70,7 +74,9 @@ let unlistenPlayer = null;
 function onKey(e) {
   if (inWizard.value) return;
   const t = e.target instanceof HTMLElement ? e.target : null;
-  if (t && (t.isContentEditable || ["INPUT", "TEXTAREA", "SELECT"].includes(t.tagName))) return;
+  // Media elements own Space/arrows for their native controls; typing targets
+  // belong to their text.
+  if (t && (t.isContentEditable || ["INPUT", "TEXTAREA", "SELECT", "VIDEO", "AUDIO"].includes(t.tagName))) return;
   const mod = e.metaKey || e.ctrlKey;
   if (e.code === "Space") {
     if (t && (t.tagName === "BUTTON" || t.getAttribute("role") === "button")) return;
@@ -170,11 +176,11 @@ onUnmounted(() => {
           </Transition>
         </main>
         <Transition name="bar">
-          <TransportBar v-if="player.queue.length" />
+          <TransportBar v-if="showTransport" />
         </Transition>
       </div>
       <Transition name="panel">
-        <QueuePanel v-if="player.queue.length && state.queueOpen" />
+        <QueuePanel v-if="showTransport && state.queueOpen" />
       </Transition>
     </div>
   </div>
