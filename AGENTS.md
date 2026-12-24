@@ -242,12 +242,17 @@ Requests from the host itself (127.0.0.1/::1) are always allowed; LAN clients ne
 ### Export / Import
 - `POST /api/export` - Export database as .ht file (body: type, user_id, date_from, date_to, video_ids, music_ids)
 - `POST /api/import` - Import .ht file into database (multipart file upload)
+- `GET /api/share?playlist_id=|music_id=` - Build a minimal shared .ht (just the music rows + playlist membership, ownership/channel/playlist fields stripped, `metadata.shared: true`, media embedded when on disk). Named `hometube-share-<slug>.ht`
+- `POST /api/import/share` - Merge a shared .ht (multipart: file + user_id). Same `importHt` core, but music `added_by` and playlist `user_id` are re-homed onto the receiver's user so shared items appear in THEIR library. Rejects non-shared .ht files (400)
+
+### Song/playlist sharing (mobile)
+`mobile/src/share.ts` drives the flow: sender hits `GET /api/share` (resumable download to cache) → `expo-sharing` share sheet (Nearby Share/Bluetooth/messaging). Receiver's Settings › Import routes `hometube-share-*.ht` files to `/api/import/share`, claimed by the currently selected user. Server mode only; local mode throws with guidance. Share entry points: playlist screen menu ("Share Playlist") + song menus (playlist detail, Playing, music home) and long-press a playlist card on the music home.
 
 ## Notes
 
 - **One library, one data dir**: all paths (DB, downloads, file serving) are resolved by `server/src/paths.ts` from `data_dir` in `~/.config/hometube/config.json` (see `ht init`); `ht serve`, `ht download`/`ht` CLI commands, `index.ts`, `ytdlp.ts`, and `scheduler.ts` all share the same data dir by default. `DB_PATH`/`DATA_DIR`/`DL_DIR` env vars override it.
 - Scheduler runs in background checking subscriptions every 60 seconds
-- **Background downloads**: server-side downloads run on a worker queue (`server/src/services/downloader.ts`, 2 workers) spawned via `yt_dlp` CLI with progress → job registry. API endpoints return `202 {job_id}`; clients poll `GET /api/downloads` (status + 0-100 progress) via `mobile/src/downloads.ts` (`waitForServerDownload`). Completed jobs write `filename`/`downloaded` back to the DB row. The lazy `/videos/{id}/file` and `/music/{id}/file` paths single-flight off an existing job (wait for it) instead of starting a duplicate download
+- **Background downloads**: server-side downloads run on a worker queue (`server/src/services/downloader.ts`, 2 workers) spawned via `yt_dlp` CLI with progress → job registry. API endpoints return `202 {job_id}`; clients poll `GET /api/downloads` (status + 0-100 progress) via `mobile/src/downloads.ts` (`waitForServerDownload`). Completed jobs write `filename`/`downloaded` back to the DB row. The lazy `/videos/{id}/file` and `/music/{id}/file` paths single-flight off an existing job (wait for it) instead of starting a duplicate download. `POST /api/music/{id}/download` answers `200 {ok, job_id: null, skipped: true}` when the file is already on disk (no pointless extraction burst on bulk retries). Mobile offline caching (`ServerProvider.cache`) therefore runs queue → wait-for-job → GET-the-ready-file, never relying on the lazy in-request download for batches
 - **Pre-download on add**: the `auto_download` server setting (default on) makes add endpoints queue a background download for every added video/music/podcast, so items are usually ready to play instantly. The scheduler also pre-warms newly-detected subscription items, and podcast feed backfill pre-warms only the newest 3 episodes (avoiding mass downloads on subscribe). Turn off with `ht settings set auto_download off` or `PUT /api/settings` `{key:"auto_download", value:"off"}` — lazy on-play downloads remain as fallback
 - Auto-delete: Videos watched >7 days ago without keep_flag are deleted
 - **Download failure memory**: a failed yt-dlp download is recorded per item in the
@@ -269,6 +274,11 @@ Requests from the host itself (127.0.0.1/::1) are always allowed; LAN clients ne
   force MP3 (`--audio-format mp3`). Legacy Python-era files may still be `.opus` — run
   `ht fixaudio` to convert the library to MP3 in place (updates `filename`/`file://` rows,
   removes originals only after a verified conversion)
+- **Desktop video codec**: `[ext=mp4]` filters the container only — YouTube's AV1 formats
+  are `.mp4` too, and plain `best` prefers them, but WKWebView on pre-M3 Macs cannot
+  decode AV1 (file downloads fine, `<video>` errors). The default `quality` format prefers
+  H.264+AAC (`bestvideo[vcodec^=avc][ext=mp4]+bestaudio[ext=m4a]/...`); per-download
+  overrides via `quality` still allow AV1/VP9 for capable clients
 - **Video experience** equals the music/podcast model: videos carry `thumbnail`, `duration`, `filename`, `position` (resume point, seconds) alongside `watched_at`. Auto-watch at ~95% / ended. `kind:"video"` playlists; mobile player resumes from `position`, flushes progress (30s), auto-watches on `playToEnd`
 - Offline: mobile caches metadata in its SQLite local DB; device cache/download flags marked on the video row
 
