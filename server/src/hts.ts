@@ -50,12 +50,16 @@ export interface ImportResult {
 
 /** Import parsed .ht metadata + zip entries. Throws on any failure after a
  * full rollback; callers format the user-facing message. `log` receives the
- * per-row progress lines the Python CLI printed. */
+ * per-row progress lines the Python CLI printed. `claimUserId` re-homes
+ * inserted rows onto the receiving user (shared-playlist imports): music
+ * `added_by` and playlist `user_id` are overwritten, so a shared playlist
+ * shows up in the receiver's library instead of the sender's. */
 export function importHt(
   db: Database,
   metadata: Record<string, Row[]>,
   entries: Record<string, Uint8Array>,
   log?: (msg: string) => void,
+  claimUserId: number | null = null,
 ): ImportResult {
   const summary: Record<string, number> = {
     users: 0,
@@ -153,7 +157,8 @@ export function importHt(
       for (const m of metadata.music) {
         remap("channels", m, "channel_id");
         remap("users", m, "added_by");
-        idMap.music[Number(m.id)] = insert("music", m);
+        const row = claimUserId != null ? { ...m, added_by: claimUserId } : m;
+        idMap.music[Number(m.id)] = insert("music", row);
         summary.music++;
         log?.(`  Imported music: ${m.title} (id ${idMap.music[Number(m.id)]})`);
       }
@@ -171,7 +176,8 @@ export function importHt(
             return s;
           });
         }
-        idMap.playlists[Number(p.id)] = insert("playlists", p);
+        const row = claimUserId != null ? { ...p, user_id: claimUserId } : p;
+        idMap.playlists[Number(p.id)] = insert("playlists", row);
         summary.playlists++;
         log?.(`  Imported playlist: ${p.name} (id ${idMap.playlists[Number(p.id)]})`);
       }

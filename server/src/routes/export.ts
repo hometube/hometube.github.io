@@ -25,6 +25,41 @@ function exportFilename(): string {
   return `hometube-export-${s}.ht`;
 }
 
+// Share-file naming: the receiving mobile app routes on this prefix (its
+// picker can't read metadata.json without buffering the whole zip).
+function shareFilename(name: string | null | undefined): string {
+  const slug =
+    String(name ?? "")
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, "-")
+      .replace(/^-+|-+$/g, "")
+      .slice(0, 40) || "share";
+  return `hometube-share-${slug}.ht`;
+}
+
+// Unzip + parse an uploaded .ht. Shared by /api/import and /api/import/share.
+async function parseHtUpload(
+  file: unknown,
+): Promise<{ metadata: Record<string, any>; entries: Record<string, Uint8Array> }> {
+  if (!(file instanceof File) || !String(file.name ?? "").endsWith(".ht")) {
+    fail(400, "File must have .ht extension");
+  }
+  let entries: Record<string, Uint8Array>;
+  try {
+    entries = unzipSync(new Uint8Array(await (file as File).arrayBuffer()));
+  } catch (e) {
+    fail(400, `Import failed: ${e instanceof Error ? e.message : String(e)}`);
+  }
+  if (!entries["metadata.json"]) fail(400, "Invalid .ht file: missing metadata.json");
+  let metadata: Record<string, any>;
+  try {
+    metadata = JSON.parse(new TextDecoder().decode(entries["metadata.json"]));
+  } catch {
+    fail(400, "Import failed: metadata.json is not valid JSON");
+  }
+  return { metadata, entries };
+}
+
 interface ExportBody {
   type?: string;
   user_id?: number | null;
@@ -130,27 +165,11 @@ export function registerExportImport(app: App) {
 
   app.post("/api/import", async (c) => {
     const form = await c.req.parseBody();
-    const file = form.file;
-    if (!(file instanceof File) || !String(file.name ?? "").endsWith(".ht")) {
-      fail(400, "File must have .ht extension");
-    }
-    let entries: Record<string, Uint8Array>;
-    try {
-      entries = unzipSync(new Uint8Array(await file.arrayBuffer()));
-    } catch (e) {
-      fail(400, `Import failed: ${e instanceof Error ? e.message : String(e)}`);
-    }
-    if (!entries["metadata.json"]) fail(400, "Invalid .ht file: missing metadata.json");
-    let metadata: Record<string, Row[]>;
-    try {
-      metadata = JSON.parse(new TextDecoder().decode(entries["metadata.json"]));
-    } catch (e) {
-      fail(400, `Import failed: ${e instanceof Error ? e.message : String(e)}`);
-    }
+    const { metadata, entries } = await parseHtUpload(form.file);
 
     const { summary } = (() => {
       try {
-        return importHt(c.env.db, metadata, entries);
+        return importHt(c.env.db, metadata as Record<string, Row[]>, entries);
       } catch (e) {
         if (e instanceof HttpError) fail(e.status, e.message);
         fail(400, `Import failed: ${e instanceof Error ? e.message : String(e)}`);
@@ -158,5 +177,151 @@ export function registerExportImport(app: App) {
     })();
 
     return c.json({ ok: true, summary });
+  });
+
+  // Shared-playlist/song import: same core as /api/import, but every inserted
+  // music/playlist row is re-homed onto `user_id` (the receiver's current
+  // user) so shared items appear in THEIR library, not the sender's. Only
+  // .ht files built by GET /api/share (metadata.shared) are accepted here.
+  app.post("/api/import/share", async (c) => {
+    const form = await c.req.parseBody();
+    const claimUserId = Number(form.user_id);
+    if (!Number.isInteger(claimUserId) || claimUserId <= 0) {
+      fail(400, "user_id is required");
+    }
+    if (!c.env.db.query("SELECT id FROM users WHERE id = ?").get(claimUserId)) {
+      fail(400, "Unknown user");
+    }
+    const { metadata, entries } = await parseHtUpload(form.file);
+    if (metadata.shared !== true) {
+      fail(400, "This is not a shared file — use the regular Import for full .ht files");
+    }
+
+    const { summary } = (() => {
+      try {
+        return importHt(
+          c.env.db,
+          metadata as Record<string, Row[]>,
+          entries,
+          undefined,
+          claimUserId,
+        );
+      } catch (e) {
+        if (e instanceof HttpError) fail(e.status, e.message);
+        fail(400, `Import failed: ${e instanceof Error ? e.message : String(e)}`);
+      }
+    })();
+
+    return c.json({ ok: true, summary });
+  });
+
+  // ---- Sharing ----
+  // GET /api/share?playlist_id=N | ?music_id=N builds a minimal .ht: just the
+  // music rows (ownership/channel/legacy-playlist fields stripped) plus — for
+  // playlists — the playlist with memberships renumbered onto the included
+  // rows. Media files are embedded when present; rows without files keep
+  // their url so the receiver can fetch them lazily. metadata.shared marks
+  // it for /api/import/share.
+  app.get("/api/share", (c) => {
+    const playlistId = c.req.query("playlist_id");
+    const musicId = c.req.query("music_id");
+    if (!playlistId && !musicId) fail(400, "playlist_id or music_id is required");
+
+    let musicRows: Row[] = [];
+    let playlistRow: Row | null = null;
+    let songIds: number[] = [];
+
+    if (playlistId) {
+      playlistRow = c.env.db
+        .query<Row, [number]>("SELECT * FROM playlists WHERE id = ?")
+        .get(Number(playlistId));
+      if (!playlistRow) fail(404, "Playlist not found");
+      if (String(playlistRow.kind ?? "music") === "video") {
+        fail(400, "Video playlist sharing isn't supported yet");
+      }
+      let songs: any[] = [];
+      try {
+        songs = playlistRow.songs ? JSON.parse(String(playlistRow.songs)) : [];
+      } catch {
+        songs = [];
+      }
+      if (!Array.isArray(songs)) songs = [];
+      if (songs.some((s) => s && s.video_id != null)) {
+        fail(400, "Video playlist sharing isn't supported yet");
+      }
+      songIds = songs
+        .map((s) => (s && s.music_id != null ? Number(s.music_id) : null))
+        .filter((x): x is number => x != null);
+      if (!songIds.length) fail(400, "Playlist has no songs to share");
+      const byId = new Map<number, Row>();
+      for (const id of songIds) {
+        const row = c.env.db.query<Row, [number]>("SELECT * FROM music WHERE id = ?").get(id);
+        if (row && !byId.has(id)) byId.set(id, row);
+      }
+      musicRows = songIds.filter((id) => byId.has(id)).map((id) => byId.get(id)!);
+    } else {
+      const row = c.env.db
+        .query<Row, [number]>("SELECT * FROM music WHERE id = ?")
+        .get(Number(musicId));
+      if (!row) fail(404, "Song not found");
+      musicRows = [row];
+    }
+
+    // Strip anything that would dangle or leak on the receiver: ownership,
+    // channel refs, legacy playlist links. The import re-homes the rest.
+    const music: any[] = musicRows.map((m) => ({
+      ...serialize(m),
+      added_by: null,
+      channel_id: null,
+      playlist_id: null,
+      is_playlist: false,
+    }));
+
+    const playlists = playlistRow
+      ? [
+          {
+            id: playlistRow.id,
+            name: playlistRow.name,
+            kind: String(playlistRow.kind ?? "music"),
+            user_id: null,
+            created_at: playlistRow.created_at,
+            songs: music.map((m: any, i: number) => ({ music_id: m.id, position: i })),
+          },
+        ]
+      : [];
+
+    const metadata = {
+      version: 2,
+      exported_at: utcNowIso(),
+      shared: true,
+      users: [],
+      channels: [],
+      subscriptions: [],
+      videos: [],
+      music,
+      playlists,
+      settings: [],
+    };
+
+    const entries: Record<string, Uint8Array> = {
+      "metadata.json": strToU8(JSON.stringify(metadata, null, 2)),
+    };
+    const mDir = join(downloadsDir(), "music");
+    for (const m of music) {
+      if (!m.filename) continue;
+      const path = join(mDir, String(m.filename));
+      if (existsSync(path)) entries[`music/${m.filename}`] = new Uint8Array(readFileSync(path));
+    }
+
+    const bytes = zipSync(entries);
+    const fname = shareFilename(
+      playlistRow ? playlistRow.name : (music[0] as any)?.title,
+    );
+    return new Response(bytes, {
+      headers: {
+        "content-type": "application/zip",
+        "content-disposition": `attachment; filename="${fname}"`,
+      },
+    });
   });
 }
