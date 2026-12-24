@@ -2,7 +2,7 @@
   "expo": {
     "name": "HomeTube",
     "slug": "hoekz",
-    "version": "1.0.1",
+    "version": "1.0.2",
     "orientation": "portrait",
     "scheme": "hometube",
     "icon": "./assets/foreground-icon.png",
@@ -27,7 +27,7 @@
         "monochromeImage": "./assets/foreground-icon.png"
       },
       "package": "com.hometube.app",
-      "versionCode": 5,
+      "versionCode": 6,
       "permissions": [
         "FOREGROUND_SERVICE",
         "FOREGROUND_SERVICE_MEDIA_PLAYBACK",
