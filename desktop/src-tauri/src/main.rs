@@ -499,6 +499,21 @@ fn server_log_path(state: State<ServerState>) -> Option<String> {
         .map(|p| p.display().to_string())
 }
 
+/// Desktop UI (webview) log lines. The Vue app (src/logger.js) forwards
+/// uncaught errors, unhandled rejections, Vue component errors, and
+/// console.error/warn here so they land in the same ring buffer and rolling
+/// log file as [backend]/[desktop] lines — client-side bugs become
+/// diagnosable from hometube-desktop.log alone, without DevTools.
+#[tauri::command]
+fn ui_log(state: State<ServerState>, level: String, message: String) {
+    let level = level.trim();
+    if level.is_empty() {
+        log(&state, format!("[ui] {message}"));
+    } else {
+        log(&state, format!("[ui:{level}] {message}"));
+    }
+}
+
 #[tauri::command]
 fn server_start(state: State<ServerState>) -> Result<ServerStatus, String> {
     if status_of(&state).running {
@@ -739,6 +754,7 @@ fn main() {
             server_status,
             server_logs,
             server_log_path,
+            ui_log,
             server_start,
             server_stop,
             storage_info,

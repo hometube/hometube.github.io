@@ -144,6 +144,17 @@ See `docs/tauri-desktop-plan.md`.
    run to keep the local artifacts. Prefer this route when GitHub's arm64
    macOS runner pool is capacity-starved (seen twice on 2026-12-24).
 
+**UI log capture**: `desktop/src/logger.js` forwards uncaught errors,
+unhandled promise rejections, Vue component errors/warnings, failed resource
+loads (incl. stale dynamic-import chunks), and `console.error/warn` through
+the `ui_log` Tauri command into the same rolling log file as the
+`[backend]`/`[desktop]` lines, prefixed `[ui:level]` (identical messages
+within 5s are deduped). The file lives in the platform app-log dir — macOS
+`~/Library/Logs/io.hometube.desktop/hometube-desktop.log`, Windows
+`%LOCALAPPDATA%\io.hometube.desktop\logs\hometube-desktop.log`; Settings
+shows the live stream and the path. For remote debugging, have the user send
+that one file — it contains shell + server + UI logs together.
+
 ### Mobile (React Native / Expo)
 ```bash
 cd mobile
